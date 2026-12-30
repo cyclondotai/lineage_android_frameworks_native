@@ -28,8 +28,10 @@
 #include <gtest/gtest.h>
 #include <powermanager/PowerHalWrapper.h>
 #include <ui/DisplayId.h>
+#include <atomic>
 #include <chrono>
 #include <future>
+#include <thread>
 #include "mock/PowerAdvisor/MockPowerHalController.h"
 #include "mock/PowerAdvisor/MockPowerHintSessionWrapper.h"
 
@@ -58,6 +60,7 @@ public:
     ftl::Flags<Workload> getCommittedWorkload() const;
     ftl::Flags<Workload> getQueuedWorkload() const;
     int64_t toNanos(Duration d);
+    size_t getTimedDisplayCount();
 
     struct GpuTestConfig {
         bool adpfGpuFlagOn;
@@ -94,6 +97,11 @@ bool PowerAdvisorTest::sessionExists() {
 
 int64_t PowerAdvisorTest::toNanos(Duration d) {
     return std::chrono::nanoseconds(d).count();
+}
+
+size_t PowerAdvisorTest::getTimedDisplayCount() {
+    std::scoped_lock lock(mPowerAdvisor->mDisplayTimingMutex);
+    return mPowerAdvisor->mDisplayTimingData.size();
 }
 
 void PowerAdvisorTest::SetUp() {
@@ -854,6 +862,35 @@ TEST_F(PowerAdvisorTest, fmq_sendHint_queueFull) {
     mPowerAdvisor->notifyCpuLoadUp();
     ASSERT_EQ(mBackendFmq->availableToRead(), 2uL);
     ASSERT_EQ(hint, SessionHint::CPU_LOAD_UP);
+}
+
+// With offload_gpu_composition the background thread reports the timing of virtual displays while
+// the main thread reports that of the others. Both add displays to the same table, so without a
+// lock an insert is lost, or the table's links end up in a loop and the main thread spins in it
+// forever (CYC-256).
+TEST_F(PowerAdvisorTest, displayTimingFromTwoThreadsKeepsEveryDisplay) {
+    constexpr int kRounds = 2000;
+    constexpr uint32_t kDisplaysPerThread = 64;
+
+    for (int round = 0; round < kRounds; round++) {
+        SetUp();
+        std::atomic<int> ready = 0;
+        const auto report = [&](uint32_t firstId) {
+            ready++;
+            while (ready < 2) {
+            }
+            for (uint32_t i = 0; i < kDisplaysPerThread; i++) {
+                const DisplayId id = GpuVirtualDisplayId(firstId + i);
+                mPowerAdvisor->setRequiresRenderEngine(id, true);
+                mPowerAdvisor->setGpuStartTime(id, TimePoint::now());
+                mPowerAdvisor->setSkippedValidate(id, true);
+            }
+        };
+        std::thread offload(report, kDisplaysPerThread);
+        report(0);
+        offload.join();
+        ASSERT_EQ(getTimedDisplayCount(), 2 * kDisplaysPerThread) << "round " << round;
+    }
 }
 
 TEST_F(PowerAdvisorTest, trackQueuedWorkloads) {
