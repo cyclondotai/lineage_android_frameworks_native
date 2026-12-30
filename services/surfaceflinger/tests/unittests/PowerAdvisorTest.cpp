@@ -61,6 +61,7 @@ public:
     ftl::Flags<Workload> getQueuedWorkload() const;
     int64_t toNanos(Duration d);
     size_t getTimedDisplayCount();
+    void forgetTimedDisplays();
 
     struct GpuTestConfig {
         bool adpfGpuFlagOn;
@@ -102,6 +103,12 @@ int64_t PowerAdvisorTest::toNanos(Duration d) {
 size_t PowerAdvisorTest::getTimedDisplayCount() {
     std::scoped_lock lock(mPowerAdvisor->mDisplayTimingMutex);
     return mPowerAdvisor->mDisplayTimingData.size();
+}
+
+void PowerAdvisorTest::forgetTimedDisplays() {
+    std::scoped_lock lock(mPowerAdvisor->mDisplayTimingMutex);
+    // A new table, not clear() or = {}, which keep its size: it has to grow again.
+    mPowerAdvisor->mDisplayTimingData = decltype(mPowerAdvisor->mDisplayTimingData)();
 }
 
 void PowerAdvisorTest::SetUp() {
@@ -873,7 +880,7 @@ TEST_F(PowerAdvisorTest, displayTimingFromTwoThreadsKeepsEveryDisplay) {
     constexpr uint32_t kDisplaysPerThread = 64;
 
     for (int round = 0; round < kRounds; round++) {
-        SetUp();
+        forgetTimedDisplays();
         std::atomic<int> ready = 0;
         const auto report = [&](uint32_t firstId) {
             ready++;
